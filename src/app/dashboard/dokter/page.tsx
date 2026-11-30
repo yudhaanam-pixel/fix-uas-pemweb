@@ -5,6 +5,7 @@ import { DashboardLayout } from '@/components/dashboard/dashboard-layout';
 import { isDemoSession, useAuth } from '@/lib/auth-context';
 import { ClinicService } from '@/lib/clinic-service';
 import { Appointment, Doctor, MedicalRecord } from '@/types/database';
+import { updateAppointmentStatusSupabase, getTodayWIB } from '@/lib/supabase-clinic-service';
 import { formatDateIndo, formatTimeIndo, getStatusBadge } from '@/lib/utils';
 import { FileUploader } from '@/components/ui/file-uploader';
 import {
@@ -57,7 +58,7 @@ export default function DoctorDashboard() {
     const useSupabase = isSupabaseConfigured && !isDemoSession();
     const refreshData = async () => {
       if (!user) return;
-      const today = new Date().toISOString().split('T')[0];
+      const today = getTodayWIB();
       setTodayStr(today);
 
       try {
@@ -155,11 +156,19 @@ export default function DoctorDashboard() {
     }
   };
 
-  // Call patient (mark as 'diperiksa')
+  // Call patient (mark as 'diperiksa') — Supabase + localStorage fallback
   const handleCallPatient = (apt: Appointment) => {
-    ClinicService.updateAppointmentStatus(apt.id, 'diperiksa');
+    // Optimistic UI update
     setSelectedAppointment({ ...apt, status: 'diperiksa' });
+    setAppointments((prev) =>
+      prev.map((a) => (a.id === apt.id ? { ...a, status: 'diperiksa' } : a))
+    );
     toast.success(`Memanggil antrean ${apt.queue_code} ke ${currentDoctor?.room_number}!`);
+
+    // Persist to Supabase (non-blocking); fall back to localStorage on error
+    updateAppointmentStatusSupabase(apt.id, 'diperiksa').catch(() => {
+      ClinicService.updateAppointmentStatus(apt.id, 'diperiksa');
+    });
 
     // Voice announcement if supported
     if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
@@ -184,8 +193,8 @@ export default function DoctorDashboard() {
 
     setIsSavingRecord(true);
     try {
-      const useSupabase = isSupabaseConfigured && !isDemoSession();
-      const saved = await ClinicService.saveMedicalRecord({
+      const { saveMedicalRecordSupabase } = await import('@/lib/supabase-clinic-service');
+      const saved = await saveMedicalRecordSupabase({
         appointment_id: selectedAppointment.id,
         patient_id: selectedAppointment.patient_id || 'user-pasien',
         doctor_id: selectedAppointment.doctor_id,
@@ -204,7 +213,7 @@ export default function DoctorDashboard() {
         prescription_text: prescription,
         attachment_urls: attachmentUrls,
         doctor_notes: doctorNotes,
-      }, useSupabase);
+      });
 
       const completedAppointment = {
         ...selectedAppointment,

@@ -1,23 +1,26 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { DashboardLayout } from '@/components/dashboard/dashboard-layout';
 import { useAuth } from '@/lib/auth-context';
-import { ClinicService } from '@/lib/clinic-service';
-import { Appointment, Doctor, Department, Schedule } from '@/types/database';
+import { Appointment, Doctor, Department } from '@/types/database';
 import { formatDateIndo, formatRupiah, getStatusBadge } from '@/lib/utils';
+import {
+  bookAppointmentSupabase,
+  checkDoctorQuotaSupabase,
+  fetchDepartments,
+  fetchDoctors,
+  fetchPatientAppointments,
+  getTodayWIB,
+  updateAppointmentStatusSupabase,
+} from '@/lib/supabase-clinic-service';
 import {
   Activity,
   Calendar,
-  CheckCircle2,
   Clock,
   FileText,
-  MapPin,
-  QrCode,
   Sparkles,
-  Stethoscope,
   Ticket,
-  User,
   XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -27,6 +30,8 @@ export default function PatientDashboard() {
   const [appointments, setAppointments] = useState<Appointment[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [doctors, setDoctors] = useState<Doctor[]>([]);
+  const [isLoading, setIsLoading] = useState(true);
+  const [isBooking, setIsBooking] = useState(false);
 
   // Booking form state
   const [selectedDeptId, setSelectedDeptId] = useState('');
@@ -34,27 +39,52 @@ export default function PatientDashboard() {
   const [selectedDate, setSelectedDate] = useState('');
   const [today, setToday] = useState('');
   const [complaint, setComplaint] = useState('');
+  const [quotaInfo, setQuotaInfo] = useState<{
+    booked: number;
+    quota: number;
+    isFull: boolean;
+    remaining: number;
+  } | null>(null);
+
+  // Load departments, doctors, and patient appointments from Supabase
+  const loadData = useCallback(async () => {
+    if (!user) return;
+    try {
+      const todayWIB = getTodayWIB();
+      setToday(todayWIB);
+      setSelectedDate(todayWIB);
+
+      const [depts, docs, appts] = await Promise.all([
+        fetchDepartments(),
+        fetchDoctors(),
+        fetchPatientAppointments(user.id),
+      ]);
+      setDepartments(depts);
+      setDoctors(docs);
+      setAppointments(appts);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Gagal memuat data.');
+    } finally {
+      setIsLoading(false);
+    }
+  }, [user]);
 
   useEffect(() => {
-    const todayStr = new Date().toISOString().split('T')[0];
-    setToday(todayStr);
-    setSelectedDate(todayStr);
+    void loadData();
+  }, [loadData]);
 
-    const refreshData = () => {
-      const all = ClinicService.getAppointments();
-      // Filter for current patient if logged in
-      const patientAppts = user
-        ? all.filter((a) => a.patient_id === user.id || a.patient_nik === user.nik)
-        : all.slice(0, 3);
-      setAppointments(patientAppts);
-      setDepartments(ClinicService.getDepartments().filter((d) => d.is_active));
-      setDoctors(ClinicService.getDoctors().filter((d) => d.is_active));
-    };
-
-    refreshData();
-    window.addEventListener('clinic_data_updated', refreshData);
-    return () => window.removeEventListener('clinic_data_updated', refreshData);
-  }, [user]);
+  // Check quota whenever doctor/date changes
+  useEffect(() => {
+    if (!selectedDoctorId || !selectedDate) {
+      setQuotaInfo(null);
+      return;
+    }
+    let cancelled = false;
+    checkDoctorQuotaSupabase(selectedDoctorId, selectedDate)
+      .then((info) => { if (!cancelled) setQuotaInfo(info); })
+      .catch(() => setQuotaInfo(null));
+    return () => { cancelled = true; };
+  }, [selectedDoctorId, selectedDate]);
 
   // Find active appointment for today or upcoming
   const activeAppointment = appointments.find(
@@ -65,41 +95,62 @@ export default function PatientDashboard() {
     ? doctors.filter((d) => d.department_id === selectedDeptId)
     : doctors;
 
-  const quotaInfo = selectedDoctorId && selectedDate
-    ? ClinicService.checkDoctorQuota(selectedDoctorId, selectedDate)
-    : null;
-
-  const handleBook = (e: React.FormEvent) => {
+  const handleBook = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedDoctorId || !selectedDate) {
+    if (!selectedDoctorId || !selectedDate || !user) {
       toast.error('Harap pilih poliklinik, dokter, dan tanggal kunjungan.');
       return;
     }
 
-    const res = ClinicService.bookAppointment({
-      patient_id: user?.id,
-      patient_name: user?.full_name || 'Pasien',
-      patient_nik: user?.nik || '',
-      patient_phone: user?.phone || '',
-      doctor_id: selectedDoctorId,
-      appointment_date: selectedDate,
+    const selectedDoctor = doctors.find((d) => d.id === selectedDoctorId);
+    const deptCode = selectedDoctor?.department?.code || 'POL';
+
+    setIsBooking(true);
+    const res = await bookAppointmentSupabase({
+      patientId: user.id,
+      patientName: user.full_name || 'Pasien',
+      patientNik: user.nik,
+      patientPhone: user.phone,
+      doctorId: selectedDoctorId,
+      date: selectedDate,
       complaint: complaint || 'Pemeriksaan rutin',
+      deptCode,
     });
+    setIsBooking(false);
 
     if (res.success && res.appointment) {
       toast.success(`Berhasil! Nomor antrean Anda: ${res.appointment.queue_code}`);
       setComplaint('');
+      // Refresh appointments list
+      void loadData();
     } else {
       toast.error(res.error || 'Gagal mendaftar');
     }
   };
 
-  const handleCancelAppointment = (id: string) => {
-    if (confirm('Apakah Anda yakin ingin membatalkan antrean ini?')) {
-      ClinicService.updateAppointmentStatus(id, 'batal');
+  const handleCancelAppointment = async (id: string) => {
+    if (!confirm('Apakah Anda yakin ingin membatalkan antrean ini?')) return;
+    try {
+      await updateAppointmentStatusSupabase(id, 'batal');
       toast.info('Antrean telah dibatalkan');
+      void loadData();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Gagal membatalkan antrean.');
     }
   };
+
+  if (isLoading) {
+    return (
+      <DashboardLayout requiredRole="pasien">
+        <div className="flex items-center justify-center h-64">
+          <div className="text-center space-y-2">
+            <div className="h-8 w-8 border-2 border-blue-600 border-t-transparent rounded-full animate-spin mx-auto" />
+            <p className="text-xs text-slate-500">Memuat data dari Supabase...</p>
+          </div>
+        </div>
+      </DashboardLayout>
+    );
+  }
 
   return (
     <DashboardLayout requiredRole="pasien">
@@ -317,10 +368,14 @@ export default function PatientDashboard() {
 
               <button
                 type="submit"
-                disabled={quotaInfo?.isFull || !selectedDoctorId}
+                disabled={quotaInfo?.isFull || !selectedDoctorId || isBooking}
                 className="w-full rounded-xl bg-blue-600 hover:bg-blue-700 disabled:bg-slate-300 text-white font-semibold py-3 text-xs shadow-sm shadow-blue-600/20 transition-all cursor-pointer"
               >
-                {quotaInfo?.isFull ? 'Kuota Penuh - Pilih Jadwal Lain' : 'Daftar Kunjungan & Ambil Tiket'}
+                {isBooking
+                  ? 'Mendaftarkan...'
+                  : quotaInfo?.isFull
+                  ? 'Kuota Penuh - Pilih Jadwal Lain'
+                  : 'Daftar Kunjungan & Ambil Tiket'}
               </button>
             </form>
           </div>
@@ -367,10 +422,32 @@ export default function PatientDashboard() {
                 <li>Pemeriksaan &amp; rekam medis digital selesai.</li>
               </ol>
             </div>
+
+            {/* Riwayat antrean terakhir */}
+            {appointments.length > 0 && (
+              <div className="bg-white rounded-2xl border border-slate-200 p-5 shadow-xs space-y-3">
+                <h3 className="font-bold text-xs text-slate-700 uppercase tracking-wider flex items-center gap-1.5">
+                  <FileText className="h-4 w-4 text-blue-600" /> Riwayat Antrean Terakhir
+                </h3>
+                {appointments.slice(0, 3).map((apt) => {
+                  const badge = getStatusBadge(apt.status);
+                  return (
+                    <div key={apt.id} className="flex items-center justify-between text-xs py-1.5 border-b border-slate-50 last:border-0">
+                      <div>
+                        <span className="font-mono font-bold text-blue-700">{apt.queue_code}</span>
+                        <span className="text-slate-500 ml-2">{formatDateIndo(apt.appointment_date)}</span>
+                      </div>
+                      <span className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold border ${badge.badgeClass}`}>
+                        {badge.label}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
         </div>
       </div>
     </DashboardLayout>
   );
 }
-
